@@ -973,11 +973,39 @@
                   ? Math.max(250, Math.round(facSummary.stockInHand / facSummary.palletsInHand))
                   : 1250;
 
-                const horizonLabels = [
-                  { month: "Dec '26", full: "December 2026 (Peak Year-End)", seasonalFactor: 1.06 },
-                  { month: "Jan '27", full: "January 2027 (Q4 Opening)", seasonalFactor: 1.02 },
-                  { month: "Feb '27", full: "February 2027 (Pre-Fiscal Close)", seasonalFactor: 1.04 }
-                ];
+                // Dynamic rolling 3-month horizon anchored from latest data month
+                const mNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+                const baseIso = latestIsoDate || "2026-11-30";
+                const baseYear = Number(baseIso.slice(0, 4)) || 2026;
+                const baseMonthIdx = (Number(baseIso.slice(5, 7)) || 11) - 1;
+                const seasonalByMonth = [1.02, 1.04, 1.08, 0.96, 0.98, 1.00, 1.03, 1.05, 1.04, 1.07, 1.05, 1.06];
+
+                const horizonLabels = [1, 2, 3].map((step) => {
+                  const totalMo = baseMonthIdx + step;
+                  const yr = baseYear + Math.floor(totalMo / 12);
+                  const mo = totalMo % 12;
+                  return {
+                    month: `${mNames[mo]} '${String(yr).slice(-2)}`,
+                    seasonalFactor: seasonalByMonth[mo] || 1.02
+                  };
+                });
+
+                // Build cross-hub surplus lookup so stockout SKUs can pull from sister warehouses
+                const surplusByCode = {};
+                skus.forEach((item) => {
+                  const hubBurn = Math.max(0, Number(item.periodOutward || 0) / periodMonths);
+                  const hubCover = hubBurn > 0 ? (item.stockInHand / (hubBurn / 30)) : (item.stockInHand > 0 ? 999 : 0);
+                  const safeReserve = Math.round((hubBurn / 30) * 45);
+                  const transferable = Math.max(0, Math.floor(item.stockInHand - safeReserve));
+                  if (transferable > 0 && hubCover > 45) {
+                    if (!surplusByCode[item.code]) surplusByCode[item.code] = [];
+                    surplusByCode[item.code].push({
+                      hub: item.warehouse,
+                      available: transferable,
+                      coverDays: Math.min(999, Math.round(hubCover))
+                    });
+                  }
+                });
 
                 let runningStock = dynamicKpis.stockInHand;
                 const cards = horizonLabels.map((h, idx) => {
@@ -990,6 +1018,8 @@
                   );
                   runningStock = Math.max(0, runningStock + projInward - projOutward);
                   const projPallets = Number((runningStock / avgUnitsPerPallet).toFixed(1));
+                  const spillPlts = Number(Math.max(0, projPallets - facSummary.quota).toFixed(1));
+                  const estSpillCost = Math.round(spillPlts * spillRateInr);
                   const utilPct = facSummary.quota > 0 ? Math.round((projPallets / facSummary.quota) * 100) : 0;
                   const status = projPallets > facSummary.quota
                     ? "Spillover Alert"
@@ -1004,6 +1034,8 @@
                     projOutward,
                     endingStock: runningStock,
                     projPallets,
+                    spillPlts,
+                    estSpillCost,
                     quota: facSummary.quota,
                     utilPct,
                     status
@@ -1019,11 +1051,17 @@
                     const daysCover = s.stockInHand <= 0 ? 0 : Math.min(999, Math.round(s.stockInHand / Math.max(0.1, dailyBurn)));
                     const targetStock = Math.round(dailyBurn * (safetyDays + 30));
                     const recReorder = Math.max(0, targetStock - s.stockInHand);
+                    const estReorderCost = Math.round(recReorder * Number(s.unitPrice || 0));
                     const urgency = daysCover < 15
                       ? "Reorder Immediately"
                       : daysCover <= safetyDays
                       ? "Order Next Cycle"
                       : "Healthy";
+
+                    const donors = (surplusByCode[s.code] || [])
+                      .filter((d) => d.hub !== s.warehouse)
+                      .sort((a, b) => b.available - a.available);
+                    const bestDonor = (recReorder > 0 && donors.length > 0) ? donors[0] : null;
 
                     return {
                       ...s,
@@ -1031,6 +1069,8 @@
                       simMonthlyBurn,
                       daysCover,
                       recReorder,
+                      estReorderCost,
+                      bestDonor,
                       urgency
                     };
                   })
@@ -1041,7 +1081,38 @@
                   });
 
                 return { cards, watchlist, avgMonthlyOut };
-              }, [isCalendarFiltered, dateSpanDays, months.length, dynamicKpis, facSummary, growthPct, safetyDays, facilitySkus]);
+              }, [isCalendarFiltered, dateSpanDays, months.length, dynamicKpis, facSummary, latestIsoDate, skus, growthPct, safetyDays, spillRateInr, facilitySkus]);
+
+              const exportForecastCsv = () => {
+                const rowsToExport = forecastData.watchlist.filter(
+                  (s) => forecastUrgencyFilter === "All" || s.urgency === forecastUrgencyFilter
+                );
+                const headers = ["SKU Code", "Description", "Hub", "Current Stock", "Sim Monthly Burn", "Days of Cover", "Recommended Reorder", "Est Reorder Value (INR)", "Inter-Hub Transfer Option", "Urgency Status"];
+                const csvRows = [
+                  headers.join(","),
+                  ...rowsToExport.map((s) =>
+                    [
+                      s.code,
+                      s.description,
+                      s.warehouse,
+                      s.stockInHand,
+                      s.simMonthlyBurn,
+                      s.daysCover,
+                      s.recReorder,
+                      s.estReorderCost,
+                      s.bestDonor ? `Transfer from ${s.bestDonor.hub} (${s.bestDonor.available} avail)` : "Fresh Procurement",
+                      s.urgency
+                    ].map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`).join(",")
+                  )
+                ];
+                const blob = new Blob([csvRows.join("\n")], { type: "text/csv;charset=utf-8;" });
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.href = url;
+                link.download = `PCI_${facility}_Reorder_Transfer_Plan_${growthPct >= 0 ? "Plus" : ""}${growthPct}pct.csv`;
+                link.click();
+                URL.revokeObjectURL(url);
+              };
 
               const palletCenter = useMemo(() => {
                 const buildGauge = (hubName, defaultQuota) => {
@@ -2356,6 +2427,7 @@
                     ),
 
                   // 3-MONTH FORECAST SIMULATOR & REORDER WATCHLIST
+                  // 3-MONTH FORECAST SIMULATOR & REORDER WATCHLIST
                   activeNav === "3-Mo Forecast" &&
                     React.createElement("div", { className: "space-y-5" },
                       React.createElement("div", { className: "bg-white p-5 sm:p-6 rounded-2xl border border-slate-200 space-y-5" },
@@ -2458,11 +2530,17 @@
                                   React.createElement("span", { className: "text-slate-700 font-semibold" }, "Expected Ending Stock:"),
                                   React.createElement("span", { className: "font-mono font-extrabold text-slate-900" }, `${formatIndianNumber(c.endingStock)} units`)
                                 ),
-                                React.createElement("div", { className: "flex justify-between items-center pt-1" },
+                                React.createElement("div", { className: "flex justify-between items-center py-1 border-b border-slate-100" },
                                   React.createElement("span", { className: "text-slate-500" }, "Projected Pallet Load vs Quota:"),
                                   React.createElement("span", {
                                     className: `font-mono font-extrabold ${c.projPallets > c.quota ? "text-rose-600" : "text-slate-900"}`
                                   }, `${c.projPallets} / ${c.quota} Plts (${c.utilPct}%)`)
+                                ),
+                                React.createElement("div", { className: "flex justify-between items-center pt-0.5" },
+                                  React.createElement("span", { className: "text-slate-500" }, "Est. Monthly Spillover Rent:"),
+                                  React.createElement("span", {
+                                    className: `font-mono font-extrabold ${c.estSpillCost > 0 ? "text-rose-700" : "text-emerald-700"}`
+                                  }, c.estSpillCost > 0 ? `₹${formatIndianNumber(c.estSpillCost)} / mo (+${c.spillPlts} Plts)` : "₹0 (Within Quota)")
                                 )
                               )
                             );
@@ -2471,16 +2549,16 @@
                       ),
 
                       React.createElement("div", { className: "bg-white rounded-2xl border border-slate-200 overflow-hidden" },
-                        React.createElement("div", { className: "p-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2" },
+                        React.createElement("div", { className: "p-4 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5" },
                           React.createElement("div", null,
                             React.createElement("h3", { className: "font-bold text-slate-900 text-sm" },
-                              "Actionable Reorder & Stockout Watchlist (Fast-Moving & Priority SKUs)"
+                              "Actionable Reorder, Inter-Hub Transfer & Stockout Watchlist"
                             ),
                             React.createElement("p", { className: "text-[11px] text-slate-500" },
-                              `Burn rate based on ${scopeLabel}`
+                              `Burn rate based on ${scopeLabel} • Automatically checks sister hubs for surplus stock before ordering`
                             )
                           ),
-                          React.createElement("div", { className: "flex flex-wrap gap-1.5 text-xs" },
+                          React.createElement("div", { className: "flex flex-wrap items-center gap-1.5 text-xs" },
                             ["All", "Reorder Immediately", "Order Next Cycle", "Healthy"].map((urg) =>
                               React.createElement("button", {
                                 key: urg,
@@ -2489,7 +2567,11 @@
                                   forecastUrgencyFilter === urg ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-600"
                                 }`
                               }, urg)
-                            )
+                            ),
+                            React.createElement("button", {
+                              onClick: exportForecastCsv,
+                              className: "ml-1 px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer shadow-2xs"
+                            }, "⬇ Export Plan CSV")
                           )
                         ),
 
@@ -2504,13 +2586,14 @@
                                 React.createElement("th", { className: "p-3 text-right" }, "Sim. Monthly Burn"),
                                 React.createElement("th", { className: "p-3 text-right" }, "Days of Cover"),
                                 React.createElement("th", { className: "p-3 text-right" }, "Recommended Reorder"),
+                                React.createElement("th", { className: "p-3" }, "Inter-Hub Transfer Option"),
                                 React.createElement("th", { className: "p-3" }, "Urgency Status")
                               )
                             ),
                             React.createElement("tbody", { className: "divide-y divide-slate-100" },
                               forecastData.watchlist
                                 .filter((s) => forecastUrgencyFilter === "All" || s.urgency === forecastUrgencyFilter)
-                                .slice(0, 60)
+                                .slice(0, 80)
                                 .map((s, idx) => {
                                   const urgCls = s.urgency === "Reorder Immediately"
                                     ? "bg-rose-50 text-rose-700 border-rose-200"
@@ -2522,13 +2605,20 @@
                                       s.code,
                                       s.isPriority && React.createElement("span", { className: "ml-1.5 px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 text-[10px] font-bold" }, "Key")
                                     ),
-                                    React.createElement("td", { className: "p-3 max-w-[240px] truncate" }, s.description),
+                                    React.createElement("td", { className: "p-3 max-w-[230px] truncate" }, s.description),
                                     React.createElement("td", { className: "p-3 font-semibold" }, s.warehouse),
                                     React.createElement("td", { className: "p-3 text-right font-mono font-bold" }, formatIndianNumber(s.stockInHand)),
                                     React.createElement("td", { className: "p-3 text-right font-mono text-blue-700" }, `${formatIndianNumber(s.simMonthlyBurn)} / mo`),
                                     React.createElement("td", { className: `p-3 text-right font-mono font-extrabold ${s.daysCover < 15 ? "text-rose-600" : "text-slate-800"}` }, `${s.daysCover} days`),
                                     React.createElement("td", { className: "p-3 text-right font-mono font-extrabold text-emerald-700" },
                                       s.recReorder > 0 ? `+${formatIndianNumber(s.recReorder)} units` : "—"
+                                    ),
+                                    React.createElement("td", { className: "p-3" },
+                                      s.bestDonor
+                                        ? React.createElement("span", {
+                                            className: "px-2.5 py-0.5 rounded-lg text-[11px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200"
+                                          }, `⇄ Transfer from ${s.bestDonor.hub} (${formatIndianNumber(s.bestDonor.available)} avail)`)
+                                        : React.createElement("span", { className: "text-slate-400 text-[11px]" }, s.recReorder > 0 ? "Vendor PO Needed" : "—")
                                     ),
                                     React.createElement("td", { className: "p-3" },
                                       React.createElement("span", { className: `px-2.5 py-0.5 rounded-lg text-[11px] font-bold border ${urgCls}` }, s.urgency)
